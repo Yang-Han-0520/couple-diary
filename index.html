@@ -327,6 +327,7 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
       .then(function (d) { if (!d || !d.ok) throw new Error((d && d.error) || "error"); return d; });
   }
   function queue(op) {
+    noteChange(op);
     cloud.outbox.push(op);
     kvSet("outbox", cloud.outbox);
     flush();
@@ -358,6 +359,7 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
       if (cloud.sent.length > 300) cloud.sent.shift();
       cloud.outbox.shift(); kvSet("outbox", cloud.outbox);
       cloud.busy = false; flush();
+      if (!cloud.outbox.length) schedulePush();
     }, function (err) {
       cloud.busy = false;
       if (err.message === "unauthorized") setSync("⚠️ 링크가 맞지 않아요", true);
@@ -385,6 +387,161 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
       showPending(); render();
     }, function (err) {
       setSync(err.message === "unauthorized" ? "⚠️ 링크가 맞지 않아요" : "⚠️ 연결 안 됨 · 이 기기 기록 표시 중", true);
+    });
+  }
+
+  // ================= 알림 (폰 푸시) =================
+  // 이 폰에서 기록하면 → 다른 폰에 알림. 암호화·서명은 폰(브라우저)이 하고, 구글 서버는 그대로 전달만 한다.
+  // 표준: RFC 8291(내용 암호화 aes128gcm), RFC 8292(VAPID 서명 ES256)
+  var PUSH_CAT = { photo: ["사진", "장"], event: ["일정", "개"], day: ["하루 기록", "개"], region: ["지도", "곳"], food: ["맛집", "곳"], media: ["볼거리", "개"], bucket: ["버킷리스트", "개"] };
+  var PUSH_SUBJECT = "https://yang-han-0520.github.io/couple-diary/";
+  function enc8(s) { return new TextEncoder().encode(s); }
+  function b64u(buf) { var b = new Uint8Array(buf), s = ""; for (var i = 0; i < b.length; i++) s += String.fromCharCode(b[i]); return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); }
+  function b64std(buf) { var b = new Uint8Array(buf), s = ""; for (var i = 0; i < b.length; i++) s += String.fromCharCode(b[i]); return btoa(s); }
+  function unb64u(s) { s = String(s).replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/"); while (s.length % 4) s += "="; var bin = atob(s), b = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i); return b; }
+  function bcat() { var n = 0, i, o = 0; for (i = 0; i < arguments.length; i++) n += arguments[i].length; var out = new Uint8Array(n); for (i = 0; i < arguments.length; i++) { out.set(arguments[i], o); o += arguments[i].length; } return out; }
+  function hkdf(salt, ikm, info, len) {
+    return crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]).then(function (k) {
+      return crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: salt, info: info }, k, len * 8);
+    }).then(function (b) { return new Uint8Array(b); });
+  }
+  // 받는 폰의 공개키(p256dh)·auth로 내용 암호화. asKeys·salt는 시험할 때만 넘김
+  function pushEncrypt(p256dh, auth, plain, asKeys, salt) {
+    var ua = unb64u(p256dh), au = unb64u(auth), asPub;
+    salt = salt || crypto.getRandomValues(new Uint8Array(16));
+    var kp = asKeys ? Promise.resolve(asKeys) : crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+    return kp.then(function (k) {
+      asKeys = k;
+      return Promise.all([crypto.subtle.exportKey("raw", k.publicKey), crypto.subtle.importKey("raw", ua, { name: "ECDH", namedCurve: "P-256" }, false, [])]);
+    }).then(function (x) {
+      asPub = new Uint8Array(x[0]);
+      return crypto.subtle.deriveBits({ name: "ECDH", public: x[1] }, asKeys.privateKey, 256);
+    }).then(function (secret) {
+      return hkdf(au, new Uint8Array(secret), bcat(enc8("WebPush: info\u0000"), ua, asPub), 32);
+    }).then(function (ikm) {
+      return Promise.all([hkdf(salt, ikm, enc8("Content-Encoding: aes128gcm\u0000"), 16), hkdf(salt, ikm, enc8("Content-Encoding: nonce\u0000"), 12)]);
+    }).then(function (x) {
+      return crypto.subtle.importKey("raw", x[0], "AES-GCM", false, ["encrypt"]).then(function (cek) {
+        return crypto.subtle.encrypt({ name: "AES-GCM", iv: x[1] }, cek, bcat(plain, new Uint8Array([2])));
+      });
+    }).then(function (ct) {
+      return bcat(salt, new Uint8Array([0, 0, 16, 0, 65]), asPub, new Uint8Array(ct)); // 레코드 크기 4096, 키 길이 65
+    });
+  }
+  function vapidJwt(aud, jwk) {
+    var head = b64u(enc8(JSON.stringify({ typ: "JWT", alg: "ES256" })));
+    var body = b64u(enc8(JSON.stringify({ aud: aud, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: PUSH_SUBJECT })));
+    return crypto.subtle.importKey("jwk", { kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y, d: jwk.d }, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]).then(function (k) {
+      return crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, k, enc8(head + "." + body));
+    }).then(function (sig) { return head + "." + body + "." + b64u(sig); });
+  }
+  function myDev() { var d = lsGet("ug_dev", ""); if (!d) { d = uid(); lsSet("ug_dev", d); } return d; }
+  function pushSupported() { return "serviceWorker" in navigator && "PushManager" in window && "Notification" in window && !!(window.crypto && crypto.subtle); }
+  function isIos() { return /iPhone|iPad|iPod/.test(navigator.userAgent); }
+  // 서버의 알림 열쇠(VAPID). 아직 없으면 이 폰이 만들어서 맡긴다 (먼저 맡긴 것이 쓰임)
+  function pushInfo(create) {
+    return api({ a: "pushInfo" }).then(function (d) {
+      if (d.pub || !create) return d;
+      return crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]).then(function (k) {
+        return Promise.all([crypto.subtle.exportKey("raw", k.publicKey), crypto.subtle.exportKey("jwk", k.privateKey)]);
+      }).then(function (x) {
+        return api({ a: "pushInfo", offer: { pub: b64u(x[0]), jwk: { x: x[1].x, y: x[1].y, d: x[1].d } } });
+      });
+    });
+  }
+  function subscribeHere(pub) {
+    return navigator.serviceWorker.ready.then(function (reg) {
+      return reg.pushManager.getSubscription().then(function (old) {
+        var oldKey = old && old.options && old.options.applicationServerKey;
+        if (old && oldKey && b64u(oldKey) !== pub) return old.unsubscribe().then(function () { return null; });
+        return old;
+      }).then(function (old) {
+        return old || reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64u(pub) });
+      });
+    });
+  }
+  // 알림 켜기: 반드시 버튼 누른 자리에서 바로 부름 (아이폰은 누른 직후에만 허락 창을 띄움)
+  function enablePush(who) {
+    if (!pushSupported()) return Promise.reject(new Error("unsupported"));
+    return Notification.requestPermission().then(function (perm) {
+      if (perm !== "granted") throw new Error("denied");
+      return pushInfo(true);
+    }).then(function (d) {
+      if (!d.pub) throw new Error("nokey");
+      return subscribeHere(d.pub);
+    }).then(function (sub) {
+      lsSet("ug_who", who); lsSet("ug_push", "1"); lsSet("ug_pushep", sub.endpoint);
+      return api({ a: "pushSub", dev: myDev(), who: who, sub: sub.toJSON() });
+    });
+  }
+  function disablePush() {
+    lsSet("ug_push", "");
+    var p = pushSupported() ? navigator.serviceWorker.ready.then(function (reg) { return reg.pushManager.getSubscription(); }).then(function (s) { return s && s.unsubscribe(); }).catch(function () {}) : Promise.resolve();
+    return p.then(function () { return api({ a: "pushUnsub", dev: myDev() }); });
+  }
+  // 앱 열 때: 켜 둔 폰인데 구독이 바뀌었거나 없어졌으면 다시 등록 (허락은 이미 받았으니 창 안 뜸)
+  function checkPush() {
+    if (lsGet("ug_push", "") !== "1" || !cloudOn() || !pushSupported() || Notification.permission !== "granted") return;
+    navigator.serviceWorker.ready.then(function (reg) { return reg.pushManager.getSubscription(); }).then(function (s) {
+      if (s && s.endpoint === lsGet("ug_pushep", "")) return;
+      return pushInfo(false).then(function (d) {
+        if (!d.pub) return;
+        return subscribeHere(d.pub).then(function (sub) {
+          lsSet("ug_pushep", sub.endpoint);
+          return api({ a: "pushSub", dev: myDev(), who: lsGet("ug_who", ""), sub: sub.toJSON() });
+        });
+      });
+    }).catch(function () {});
+    if (navigator.clearAppBadge) navigator.clearAppBadge().catch(function () {});
+  }
+  function pendGet() { try { return JSON.parse(lsGet("ug_pend", "{}")) || {}; } catch (e) { return {}; } }
+  function noteChange(op) {
+    if (!cloudOn()) return;
+    var c = op.a === "upPhoto" ? "photo" : op.a === "put" ? op.c : "";
+    if (!PUSH_CAT[c]) return;
+    var p = pendGet(); p[c] = (p[c] || 0) + 1; lsSet("ug_pend", JSON.stringify(p));
+  }
+  function josa(word, a, b) { var c = word.charCodeAt(word.length - 1); return c >= 0xac00 && c <= 0xd7a3 && (c - 0xac00) % 28 ? a : b; }
+  function pushText(snap) {
+    var s = settings(), who = lsGet("ug_who", ""), name = who === "A" ? s.nameA : who === "B" ? s.nameB : "";
+    var list = Object.keys(PUSH_CAT).filter(function (c) { return snap[c] > 0; }).map(function (c) { return PUSH_CAT[c][0] + " " + snap[c] + PUSH_CAT[c][1]; }).join(", ");
+    return { title: s.title || "우리의 여정", body: name ? name + josa(name, "이", "가") + " " + list + josa(list, "을", "를") + " 남겼어요" : "새 기록: " + list, tag: "ug" };
+  }
+  // targets: 보낼 구독들, msg: {title, body, tag}
+  function pushTo(d, targets, msg) {
+    if (!d.pub || !d.jwk || !targets.length) return Promise.resolve({ codes: [] });
+    var plain = enc8(JSON.stringify(msg));
+    return Promise.all(targets.map(function (t) {
+      var sub = t.sub;
+      return Promise.all([vapidJwt(new URL(sub.endpoint).origin, d.jwk), pushEncrypt(sub.keys.p256dh, sub.keys.auth, plain)]).then(function (x) {
+        return { endpoint: sub.endpoint, headers: { Authorization: "vapid t=" + x[0] + ", k=" + d.pub, "Content-Encoding": "aes128gcm", TTL: "86400", Urgency: "normal" }, body: b64std(x[1]) };
+      });
+    })).then(function (msgs) { return api({ a: "push", msgs: msgs }); }).then(function (r) {
+      lsSet("ug_pushlog", new Date().toLocaleString("ko-KR") + " · " + (r.codes || []).join(","));
+      return r;
+    });
+  }
+  var pushT = 0, pushBusy = false;
+  function schedulePush(ms) { clearTimeout(pushT); pushT = setTimeout(sendPush, ms == null ? 5000 : ms); }
+  function sendPush() {
+    var snap = pendGet();
+    if (!cloudOn() || pushBusy || cloud.outbox.length || !Object.keys(snap).length || !(window.crypto && crypto.subtle)) return;
+    pushBusy = true;
+    var me = myDev(), who = lsGet("ug_who", "");
+    pushInfo(false).then(function (d) {
+      var targets = (d.subs || []).filter(function (x) { return x.dev !== me && !(who && x.who === who); });
+      return pushTo(d, targets, pushText(snap));
+    }).then(function () {
+      var p = pendGet();
+      Object.keys(snap).forEach(function (c) { p[c] = (p[c] || 0) - snap[c]; if (p[c] <= 0) delete p[c]; });
+      lsSet("ug_pend", JSON.stringify(p));
+    }, function () {}).then(function () { pushBusy = false; });
+  }
+  function testPush() {
+    return pushInfo(false).then(function (d) {
+      var mine = (d.subs || []).filter(function (x) { return x.dev === myDev(); });
+      if (!mine.length) throw new Error("notsub");
+      return pushTo(d, mine, { title: settings().title || "우리의 여정", body: "알림이 잘 와요 🎉", tag: "ug-test" });
     });
   }
 
@@ -1291,7 +1448,11 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
       '<hr style="border:0;border-top:1px solid var(--line);margin:18px 0">' +
       '<div class="muted">저장 상태: ' + (cloudOn() ? "둘이 같이 보는 중 (서버 연결됨)" : API_URL ? "전용 링크로 열지 않음 → 이 기기에만 저장" : "서버 연결 전 → 이 기기에만 저장") + " · 못 보낸 변경 " + cloud.outbox.length + "개</div>" +
       '<div class="btns"><button class="btn ghost small" data-inst>📲 앱으로 설치하기</button></div>' +
-      (standalone() ? '<div class="muted" style="margin-top:6px">지금 앱으로 열려 있어요</div>' : "");
+      (standalone() ? '<div class="muted" style="margin-top:6px">지금 앱으로 열려 있어요</div>' : "") +
+      '<hr style="border:0;border-top:1px solid var(--line);margin:18px 0">' +
+      '<div class="field"><label>🔔 알림 — 상대가 기록을 남기면 이 폰에 알려 줘요</label>' +
+      '<select name="who"><option value="">이 폰은 누구 거예요?</option><option value="A">' + esc(s.nameA) + '</option><option value="B">' + esc(s.nameB) + "</option></select></div>" +
+      '<div class="btns" data-pbtns></div><div class="muted" data-pstat style="margin-top:6px"></div>';
     sheet(h, function (el, close) {
       var geoOk = false;
       loadGeo("geo/capital.json").then(function (geo) {
@@ -1307,7 +1468,42 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
         close(); render();
       };
       $("[data-inst]", el).onclick = function () { close(); doInstall(); };
+      pushPanel(el);
     });
+  }
+  function pushPanel(el) {
+    var sel = $("[name=who]", el), box = $("[data-pbtns]", el), st = $("[data-pstat]", el);
+    sel.value = lsGet("ug_who", "");
+    function draw(msg) {
+      var on = lsGet("ug_push", "") === "1" && pushSupported() && Notification.permission === "granted";
+      var why = "";
+      if (!pushSupported()) why = isIos() && !standalone() ? "아이폰은 홈 화면에 추가한 앱에서만 알림을 받을 수 있어요. 사파리 공유 버튼 → 홈 화면에 추가 → 그 앱을 열고 여기서 켜 주세요." : "이 브라우저에서는 알림을 받을 수 없어요. 폰에 설치한 앱에서 켜 주세요.";
+      else if (!cloudOn()) why = "전용 링크로 연 앱에서만 알림을 쓸 수 있어요.";
+      else if (Notification.permission === "denied") why = "알림이 꺼져 있어요. 폰 설정 → 알림에서 이 앱을 허용한 뒤 다시 눌러 주세요.";
+      box.innerHTML = why ? "" : on ? '<button class="btn ghost small" data-ptest>시험 알림 받기</button><button class="btn ghost small" data-poff>알림 끄기</button>' : '<button class="btn small" data-pon>알림 켜기</button>';
+      var log = lsGet("ug_pushlog", "");
+      st.textContent = msg || why || (on ? "알림 켜짐" + (log ? " · 마지막으로 보낸 때 " + log : "") : "알림 꺼짐");
+      var b;
+      if ((b = $("[data-pon]", box))) b.onclick = function () {
+        if (!sel.value) { st.textContent = "먼저 이 폰이 누구 건지 골라 주세요."; sel.focus(); return; }
+        st.textContent = "켜는 중…";
+        enablePush(sel.value).then(function () { draw("알림 켜짐 ✓ '시험 알림 받기'로 확인해 보세요"); }, function (e) {
+          draw(e.message === "denied" ? "알림을 허용해야 켜져요. 폰 설정 → 알림에서 이 앱을 허용해 주세요." : "켜지 못했어요 (" + e.message + "). 인터넷 연결을 확인하고 다시 눌러 주세요.");
+        });
+      };
+      if ((b = $("[data-poff]", box))) b.onclick = function () { st.textContent = "끄는 중…"; disablePush().then(function () { draw("알림 꺼짐"); }, function () { draw("알림 꺼짐 (서버에 알리지 못함)"); }); };
+      if ((b = $("[data-ptest]", box))) b.onclick = function () {
+        st.textContent = "보내는 중… 몇 초 뒤 알림이 와요";
+        testPush().then(function (r) { var c = (r.codes || [])[0]; draw(c >= 200 && c < 300 ? "보냈어요. 알림이 안 오면 폰 설정 → 알림을 확인해 주세요." : "보내지 못했어요 (" + c + ")"); }, function (e) { draw("보내지 못했어요 (" + e.message + ")"); });
+      };
+    }
+    sel.onchange = function () {
+      lsSet("ug_who", sel.value);
+      if (lsGet("ug_push", "") === "1" && sel.value) {
+        navigator.serviceWorker.ready.then(function (reg) { return reg.pushManager.getSubscription(); }).then(function (s) { if (s) return api({ a: "pushSub", dev: myDev(), who: sel.value, sub: s.toJSON() }); }).catch(function () {});
+      }
+    };
+    draw();
   }
 
   // ================= 시작 =================
@@ -1326,12 +1522,12 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
     render(); showPending();
     // 전용 링크로 열었으면 서버에서 설정을 먼저 받아온 뒤, 그래도 없을 때만 설정 창을 연다
     if (!cloudOn()) { if (!settings().start) setTimeout(openSettings, 300); return flush(); }
-    return pull().then(function () { if (!settings().start && !document.querySelector(".dim")) openSettings(); }).then(flush);
+    return pull().then(function () { if (!settings().start && !document.querySelector(".dim")) openSettings(); }).then(flush).then(function () { checkPush(); if (!cloud.outbox.length) schedulePush(); });
   });
   window.addEventListener("online", flush);
-  document.addEventListener("visibilitychange", function () { if (document.visibilityState === "visible") pull(); });
+  document.addEventListener("visibilitychange", function () { if (document.visibilityState === "visible") { pull(); if (navigator.clearAppBadge) navigator.clearAppBadge().catch(function () {}); } });
   if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js").catch(function () {});
-  window.__ug = { ready: ready, db: function () { return db; }, cloud: cloud, setApi: function (u) { API_URL = u; }, pull: pull, flush: flush, render: render, putRec: putRec, addPhotoData: addPhotoData, openViewer: openViewer, albumOrder: albumOrder, exifDate: exifDate, editDay: editDay, dayPhotos: dayPhotos, dayCover: dayCover, editNote: editNote, photoMeta: photoMeta };
+  window.__ug = { ready: ready, db: function () { return db; }, cloud: cloud, setApi: function (u) { API_URL = u; }, pull: pull, flush: flush, render: render, putRec: putRec, addPhotoData: addPhotoData, openViewer: openViewer, albumOrder: albumOrder, exifDate: exifDate, editDay: editDay, dayPhotos: dayPhotos, dayCover: dayCover, editNote: editNote, photoMeta: photoMeta, pushEncrypt: pushEncrypt, vapidJwt: vapidJwt, pushText: pushText, b64u: b64u, unb64u: unb64u };
 })();
 </script>
 </body>

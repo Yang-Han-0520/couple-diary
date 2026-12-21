@@ -4,6 +4,8 @@
  * 시트에 탭 2개가 자동으로 생긴다.
  *   기록 : 일정·기념일·지도·맛집·영화·버킷리스트 등 모든 글 기록 (종류, id, 내용(JSON), 수정시각, 수정한사람, 삭제됨)
  *   사진 : 사진 목록 (id, 작은사진 파일id, 큰사진 파일id, 찍은날, 올린사람, 올린시각, 삭제됨)
+ *   알림 : 알림 받는 폰 목록 (기기, 주인, 구독, 갱신시각)
+ * 알림: 폰이 암호화·서명까지 끝낸 알림을 받아서 그대로 전달만 한다 (구독 목록에 있는 주소로만).
  * 사진 파일은 구글 드라이브 "우리기록_사진" 폴더에 저장한다 (공유 설정 없음 = 본인 계정만 열람).
  *
  * 비밀키(SECRET)를 아는 요청만 읽고 쓸 수 있다. 공개 저장소에는 비밀키를 넣지 않는다.
@@ -18,6 +20,7 @@ const MAX_THUMBS_PER_CALL = 30;
 function 처음설정() {
   shRec_();
   shPhoto_();
+  shPush_();
   Logger.log('사진 폴더: ' + folder_().getName());
 }
 
@@ -49,6 +52,10 @@ function handle_(p) {
       case 'thumbs': r = { thumbs: thumbs_(p.ids || []) }; break;
       case 'full': r = { full: full_(String(p.id || '')) }; break;
       case 'delPhoto': r = locked_(function () { return delPhoto_(String(p.id || '')); }); break;
+      case 'pushInfo': r = pushInfo_(p.offer); break;
+      case 'pushSub': r = locked_(function () { return pushSub_(p); }); break;
+      case 'pushUnsub': r = locked_(function () { return pushUnsub_(String(p.dev || '')); }); break;
+      case 'push': r = push_(p.msgs); break;
       default: return out_({ ok: false, error: 'unknown_action' });
     }
     return out_(Object.assign({ ok: true, ms: Date.now() - t0 }, r));
@@ -199,6 +206,78 @@ function delPhoto_(id) {
     try { DriveApp.getFileById(txt_(fid)).setTrashed(true); } catch (e) {}
   });
   return {};
+}
+
+// ---------- 알림 ----------
+function shPush_() { return sheet_('알림', ['기기', '주인', '구독', '갱신시각']); }
+
+function pushSubs_() {
+  return rows_(shPush_(), 3).map(function (r) {
+    let sub = null;
+    try { sub = JSON.parse(txt_(r[2])); } catch (e) {}
+    return { dev: txt_(r[0]), who: txt_(r[1]), sub: sub };
+  }).filter(function (x) { return x.dev && x.sub && x.sub.endpoint && x.sub.keys; });
+}
+
+// 알림 열쇠(VAPID)는 처음 켜는 폰이 만들어서 맡긴다. 한 번 정해지면 바꾸지 않는다.
+function pushInfo_(offer) {
+  const props = PropertiesService.getScriptProperties();
+  if (!props.getProperty('VAPID_PUB') && offer && offer.pub && offer.jwk) {
+    locked_(function () {
+      if (props.getProperty('VAPID_PUB')) return;
+      props.setProperty('VAPID_JWK', JSON.stringify({ x: offer.jwk.x, y: offer.jwk.y, d: offer.jwk.d }));
+      props.setProperty('VAPID_PUB', String(offer.pub));
+    });
+  }
+  let jwk = null;
+  try { jwk = JSON.parse(props.getProperty('VAPID_JWK') || 'null'); } catch (e) {}
+  return { pub: props.getProperty('VAPID_PUB') || '', jwk: jwk, subs: pushSubs_() };
+}
+
+function pushSub_(p) {
+  const dev = String(p.dev || '');
+  if (!dev || !p.sub || !p.sub.endpoint) throw new Error('no_sub');
+  const sh = shPush_();
+  const rows = rows_(sh, 3);
+  const row = [cell_(dev), cell_(p.who || ''), cell_(JSON.stringify(p.sub)), cell_(now_())];
+  let idx = findRow_(rows, 0, dev);
+  if (idx < 0) {
+    for (let i = 0; i < rows.length; i++) {
+      try { if (JSON.parse(txt_(rows[i][2])).endpoint === p.sub.endpoint) { idx = i + 2; break; } } catch (e) {}
+    }
+  }
+  if (idx > 0) sh.getRange(idx, 1, 1, 4).setValues([row]);
+  else appendRow_(sh, row);
+  return {};
+}
+
+function pushUnsub_(dev) {
+  const sh = shPush_();
+  const idx = findRow_(rows_(sh, 1), 0, dev);
+  if (idx > 0) sh.deleteRow(idx);
+  return {};
+}
+
+function push_(msgs) {
+  const known = {};
+  pushSubs_().forEach(function (s) { known[s.sub.endpoint] = s.dev; });
+  const list = (msgs || []).filter(function (m) { return m && known[m.endpoint]; }).slice(0, 10);
+  if (!list.length) return { codes: [] };
+  const res = UrlFetchApp.fetchAll(list.map(function (m) {
+    return {
+      url: m.endpoint,
+      method: 'post',
+      contentType: 'application/octet-stream',
+      headers: m.headers || {},
+      payload: Utilities.base64Decode(String(m.body || '')),
+      muteHttpExceptions: true,
+    };
+  }));
+  const codes = res.map(function (r) { return r.getResponseCode(); });
+  // 없어진 구독(404·410)은 목록에서 지움
+  const gone = list.filter(function (m, i) { return codes[i] === 404 || codes[i] === 410; }).map(function (m) { return known[m.endpoint]; });
+  if (gone.length) locked_(function () { gone.forEach(pushUnsub_); });
+  return { codes: codes, errs: res.map(function (r) { return r.getResponseCode() >= 300 ? r.getContentText().slice(0, 200) : ''; }) };
 }
 
 function out_(obj) {

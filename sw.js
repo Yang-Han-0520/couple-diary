@@ -1,5 +1,5 @@
 // 오프라인에서도 열리도록 파일을 저장해 둔다. 내용을 바꾸면 VERSION 숫자를 올린다.
-const VERSION = "v15";
+const VERSION = "v16";
 const CACHE = "uri-girok-" + VERSION;
 const FILES = ["./", "./index.html", "./manifest.webmanifest", "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png", "./apple-touch-icon.png", "./geo/capital.json", "./geo/korea.json"];
 
@@ -25,5 +25,30 @@ self.addEventListener("fetch", (e) => {
         return res;
       })
       .catch(() => caches.match(e.request).then((r) => r || caches.match("./index.html")))
+  );
+});
+
+// 알림: 상대 폰에서 기록하면 구글 서버를 거쳐 여기로 온다. 받으면 반드시 알림을 띄운다 (아이폰 규칙)
+self.addEventListener("push", (e) => {
+  let d = {};
+  try { d = e.data ? e.data.json() : {}; } catch (err) {}
+  const jobs = [self.registration.showNotification(d.title || "우리의 여정", {
+    body: d.body || "새 기록이 올라왔어요",
+    icon: "icon-192.png",
+    tag: d.tag || "ug",
+    renotify: true,
+    data: { url: "./" },
+  })];
+  if (self.navigator && self.navigator.setAppBadge) jobs.push(self.navigator.setAppBadge().catch(() => {}));
+  e.waitUntil(Promise.all(jobs));
+});
+// 알림 누르면 앱 열기 (이미 열려 있으면 그 창으로)
+self.addEventListener("notificationclick", (e) => {
+  e.notification.close();
+  e.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((list) => {
+      for (const c of list) if ("focus" in c) return c.focus();
+      return self.clients.openWindow("./");
+    })
   );
 });
