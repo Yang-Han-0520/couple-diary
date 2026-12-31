@@ -299,6 +299,7 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
 
   function putRec(c, id, data) {
     db.rec[c] = db.rec[c] || {};
+    if (!db.rec[c][id]) noteChange(c); // 알림은 처음 올릴 때만. 고칠 때는 안 보냄
     db.rec[c][id] = { data: data, updated: "", by: myName() };
     saveLocal();
     queue({ a: "put", c: c, id: id, data: data, by: myName() });
@@ -327,7 +328,7 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
       .then(function (d) { if (!d || !d.ok) throw new Error((d && d.error) || "error"); return d; });
   }
   function queue(op) {
-    noteChange(op);
+    if (op.a === "upPhoto") noteChange("photo");
     cloud.outbox.push(op);
     kvSet("outbox", cloud.outbox);
     flush();
@@ -495,10 +496,8 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
     if (navigator.clearAppBadge) navigator.clearAppBadge().catch(function () {});
   }
   function pendGet() { try { return JSON.parse(lsGet("ug_pend", "{}")) || {}; } catch (e) { return {}; } }
-  function noteChange(op) {
-    if (!cloudOn()) return;
-    var c = op.a === "upPhoto" ? "photo" : op.a === "put" ? op.c : "";
-    if (!PUSH_CAT[c]) return;
+  function noteChange(c) {
+    if (!cloudOn() || !PUSH_CAT[c]) return;
     var p = pendGet(); p[c] = (p[c] || 0) + 1; lsSet("ug_pend", JSON.stringify(p));
   }
   function josa(word, a, b) { var c = word.charCodeAt(word.length - 1); return c >= 0xac00 && c <= 0xd7a3 && (c - 0xac00) % 28 ? a : b; }
