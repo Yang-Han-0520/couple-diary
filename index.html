@@ -394,7 +394,7 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
   }
 
   // ================= 알림 (폰 푸시) =================
-  // 이 폰에서 기록하면 → 다른 폰에 알림. 암호화·서명은 폰(브라우저)이 하고, 구글 서버는 그대로 전달만 한다.
+  // 새로 올리면 → 알림 켠 폰 모두에 알림 (올린 사람 폰 포함). 암호화·서명은 폰(브라우저)이 하고, 구글 서버는 그대로 전달만 한다.
   // 표준: RFC 8291(내용 암호화 aes128gcm), RFC 8292(VAPID 서명 ES256)
   var PUSH_CAT = { photo: 1, event: 1, day: 1, region: 1, food: 1, media: 1, bucket: 1, bucketDone: 1 }; // 알림 보내는 기록 종류
   var PUSH_SUBJECT = "https://yang-han-0520.github.io/couple-diary/";
@@ -464,7 +464,7 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
     });
   }
   // 알림 켜기: 반드시 버튼 누른 자리에서 바로 부름 (아이폰은 누른 직후에만 허락 창을 띄움)
-  function enablePush(who) {
+  function enablePush() {
     if (!pushSupported()) return Promise.reject(new Error("unsupported"));
     return Notification.requestPermission().then(function (perm) {
       if (perm !== "granted") throw new Error("denied");
@@ -473,8 +473,8 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
       if (!d.pub) throw new Error("nokey");
       return subscribeHere(d.pub);
     }).then(function (sub) {
-      lsSet("ug_who", who); lsSet("ug_push", "1"); lsSet("ug_pushep", sub.endpoint);
-      return api({ a: "pushSub", dev: myDev(), who: who, sub: sub.toJSON() });
+      lsSet("ug_push", "1"); lsSet("ug_pushep", sub.endpoint);
+      return api({ a: "pushSub", dev: myDev(), sub: sub.toJSON() });
     });
   }
   function disablePush() {
@@ -491,7 +491,7 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
         if (!d.pub) return;
         return subscribeHere(d.pub).then(function (sub) {
           lsSet("ug_pushep", sub.endpoint);
-          return api({ a: "pushSub", dev: myDev(), who: lsGet("ug_who", ""), sub: sub.toJSON() });
+          return api({ a: "pushSub", dev: myDev(), sub: sub.toJSON() });
         });
       });
     }).catch(function () {});
@@ -503,7 +503,7 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
     var p = pendGet(); p[c] = (p[c] || 0) + (n || 1); if (p[c] <= 0) delete p[c]; lsSet("ug_pend", JSON.stringify(p));
   }
   // 무엇을 올렸는지는 알림에 적지 않는다 (열어 보면 알 수 있게)
-  function pushText() { return { title: settings().title || "우리의 여정", body: "새로운 소식이 업데이트되었어요", tag: "ug" }; }
+  function pushText() { return { title: (settings().title || "우리의 여정") + " 💗", body: "새로운 소식이 업데이트되었어요 💌", tag: "ug" }; }
   // targets: 보낼 구독들, msg: {title, body, tag}
   function pushTo(d, targets, msg) {
     if (!d.pub || !d.jwk || !targets.length) return Promise.resolve({ codes: [] });
@@ -524,10 +524,8 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
     var snap = pendGet();
     if (!cloudOn() || pushBusy || cloud.outbox.length || !Object.keys(snap).length || !(window.crypto && crypto.subtle)) return;
     pushBusy = true;
-    var me = myDev(), who = lsGet("ug_who", "");
     pushInfo(false).then(function (d) {
-      var targets = (d.subs || []).filter(function (x) { return x.dev !== me && !(who && x.who === who); });
-      return pushTo(d, targets, pushText());
+      return pushTo(d, d.subs || [], pushText()); // 알림 켠 폰 모두에게 (올린 사람 폰 포함)
     }).then(function () {
       var p = pendGet();
       Object.keys(snap).forEach(function (c) { p[c] = (p[c] || 0) - snap[c]; if (p[c] <= 0) delete p[c]; });
@@ -538,7 +536,7 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
     return pushInfo(false).then(function (d) {
       var mine = (d.subs || []).filter(function (x) { return x.dev === myDev(); });
       if (!mine.length) throw new Error("notsub");
-      return pushTo(d, mine, { title: settings().title || "우리의 여정", body: "알림이 잘 와요 🎉", tag: "ug-test" });
+      return pushTo(d, mine, { title: (settings().title || "우리의 여정") + " 💗", body: "알림이 잘 와요 💌", tag: "ug-test" });
     });
   }
 
@@ -1447,8 +1445,7 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
       '<div class="btns"><button class="btn ghost small" data-inst>📲 앱으로 설치하기</button></div>' +
       (standalone() ? '<div class="muted" style="margin-top:6px">지금 앱으로 열려 있어요</div>' : "") +
       '<hr style="border:0;border-top:1px solid var(--line);margin:18px 0">' +
-      '<div class="field"><label>🔔 알림 — 상대가 기록을 남기면 이 폰에 알려 줘요</label>' +
-      '<select name="who"><option value="">이 폰은 누구 거예요?</option><option value="A">' + esc(s.nameA) + '</option><option value="B">' + esc(s.nameB) + "</option></select></div>" +
+      '<div class="field"><label>🔔 알림 — 새로운 소식이 올라오면 이 폰에 알려 줘요</label></div>' +
       '<div class="btns" data-pbtns></div><div class="muted" data-pstat style="margin-top:6px"></div>';
     sheet(h, function (el, close) {
       var geoOk = false;
@@ -1469,8 +1466,7 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
     });
   }
   function pushPanel(el) {
-    var sel = $("[name=who]", el), box = $("[data-pbtns]", el), st = $("[data-pstat]", el);
-    sel.value = lsGet("ug_who", "");
+    var box = $("[data-pbtns]", el), st = $("[data-pstat]", el);
     function draw(msg) {
       var on = lsGet("ug_push", "") === "1" && pushSupported() && Notification.permission === "granted";
       var why = "";
@@ -1482,9 +1478,8 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
       st.textContent = msg || why || (on ? "알림 켜짐" + (log ? " · 마지막으로 보낸 때 " + log : "") : "알림 꺼짐");
       var b;
       if ((b = $("[data-pon]", box))) b.onclick = function () {
-        if (!sel.value) { st.textContent = "먼저 이 폰이 누구 건지 골라 주세요."; sel.focus(); return; }
         st.textContent = "켜는 중…";
-        enablePush(sel.value).then(function () { draw("알림 켜짐 ✓ '시험 알림 받기'로 확인해 보세요"); }, function (e) {
+        enablePush().then(function () { draw("알림 켜짐 ✓ '시험 알림 받기'로 확인해 보세요"); }, function (e) {
           draw(e.message === "denied" ? "알림을 허용해야 켜져요. 폰 설정 → 알림에서 이 앱을 허용해 주세요." : "켜지 못했어요 (" + e.message + "). 인터넷 연결을 확인하고 다시 눌러 주세요.");
         });
       };
@@ -1494,12 +1489,6 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
         testPush().then(function (r) { var c = (r.codes || [])[0]; draw(c >= 200 && c < 300 ? "보냈어요. 알림이 안 오면 폰 설정 → 알림을 확인해 주세요." : "보내지 못했어요 (" + c + ")"); }, function (e) { draw("보내지 못했어요 (" + e.message + ")"); });
       };
     }
-    sel.onchange = function () {
-      lsSet("ug_who", sel.value);
-      if (lsGet("ug_push", "") === "1" && sel.value) {
-        navigator.serviceWorker.ready.then(function (reg) { return reg.pushManager.getSubscription(); }).then(function (s) { if (s) return api({ a: "pushSub", dev: myDev(), who: sel.value, sub: s.toJSON() }); }).catch(function () {});
-      }
-    };
     draw();
   }
 
