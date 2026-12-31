@@ -299,7 +299,9 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
 
   function putRec(c, id, data) {
     db.rec[c] = db.rec[c] || {};
-    if (!db.rec[c][id]) noteChange(c); // 알림은 처음 올릴 때만. 고칠 때는 안 보냄
+    var old = db.rec[c][id];
+    if (!old) noteChange(c); // 알림은 처음 올릴 때만. 고칠 때는 안 보냄
+    else if (c === "bucket" && !!(old.data || {}).done !== !!data.done) noteChange("bucketDone", data.done ? 1 : -1); // 달성 체크는 알림, 바로 취소하면 뺌
     db.rec[c][id] = { data: data, updated: "", by: myName() };
     saveLocal();
     queue({ a: "put", c: c, id: id, data: data, by: myName() });
@@ -394,7 +396,7 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
   // ================= 알림 (폰 푸시) =================
   // 이 폰에서 기록하면 → 다른 폰에 알림. 암호화·서명은 폰(브라우저)이 하고, 구글 서버는 그대로 전달만 한다.
   // 표준: RFC 8291(내용 암호화 aes128gcm), RFC 8292(VAPID 서명 ES256)
-  var PUSH_CAT = { photo: ["사진", "장"], event: ["일정", "개"], day: ["하루 기록", "개"], region: ["지도", "곳"], food: ["맛집", "곳"], media: ["볼거리", "개"], bucket: ["버킷리스트", "개"] };
+  var PUSH_CAT = { photo: ["사진", "장"], event: ["일정", "개"], day: ["하루 기록", "개"], region: ["지도", "곳"], food: ["맛집", "곳"], media: ["볼거리", "개"], bucket: ["버킷리스트", "개"], bucketDone: ["버킷리스트 달성", "개"] };
   var PUSH_SUBJECT = "https://yang-han-0520.github.io/couple-diary/";
   function enc8(s) { return new TextEncoder().encode(s); }
   function b64u(buf) { var b = new Uint8Array(buf), s = ""; for (var i = 0; i < b.length; i++) s += String.fromCharCode(b[i]); return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); }
@@ -496,15 +498,18 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
     if (navigator.clearAppBadge) navigator.clearAppBadge().catch(function () {});
   }
   function pendGet() { try { return JSON.parse(lsGet("ug_pend", "{}")) || {}; } catch (e) { return {}; } }
-  function noteChange(c) {
+  function noteChange(c, n) {
     if (!cloudOn() || !PUSH_CAT[c]) return;
-    var p = pendGet(); p[c] = (p[c] || 0) + 1; lsSet("ug_pend", JSON.stringify(p));
+    var p = pendGet(); p[c] = (p[c] || 0) + (n || 1); if (p[c] <= 0) delete p[c]; lsSet("ug_pend", JSON.stringify(p));
   }
   function josa(word, a, b) { var c = word.charCodeAt(word.length - 1); return c >= 0xac00 && c <= 0xd7a3 && (c - 0xac00) % 28 ? a : b; }
   function pushText(snap) {
     var s = settings(), who = lsGet("ug_who", ""), name = who === "A" ? s.nameA : who === "B" ? s.nameB : "";
-    var list = Object.keys(PUSH_CAT).filter(function (c) { return snap[c] > 0; }).map(function (c) { return PUSH_CAT[c][0] + " " + snap[c] + PUSH_CAT[c][1]; }).join(", ");
-    return { title: s.title || "우리의 여정", body: name ? name + josa(name, "이", "가") + " " + list + josa(list, "을", "를") + " 남겼어요" : "새 기록: " + list, tag: "ug" };
+    var list = Object.keys(PUSH_CAT).filter(function (c) { return c !== "bucketDone" && snap[c] > 0; }).map(function (c) { return PUSH_CAT[c][0] + " " + snap[c] + PUSH_CAT[c][1]; }).join(", ");
+    var body = !list ? "" : name ? name + josa(name, "이", "가") + " " + list + josa(list, "을", "를") + " 남겼어요" : "새 기록: " + list;
+    var n = snap.bucketDone || 0, done = "버킷리스트 " + n + "개를 달성했어요 🎉";
+    if (n > 0) body = body ? body + "\n" + done : (name ? name + josa(name, "이", "가") + " " : "") + done;
+    return { title: s.title || "우리의 여정", body: body, tag: "ug" };
   }
   // targets: 보낼 구독들, msg: {title, body, tag}
   function pushTo(d, targets, msg) {
@@ -1526,7 +1531,7 @@ nav.tabs button.on{color:var(--accent);font-weight:700}
   window.addEventListener("online", flush);
   document.addEventListener("visibilitychange", function () { if (document.visibilityState === "visible") { pull(); if (navigator.clearAppBadge) navigator.clearAppBadge().catch(function () {}); } });
   if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js").catch(function () {});
-  window.__ug = { ready: ready, db: function () { return db; }, cloud: cloud, setApi: function (u) { API_URL = u; }, pull: pull, flush: flush, render: render, putRec: putRec, addPhotoData: addPhotoData, openViewer: openViewer, albumOrder: albumOrder, exifDate: exifDate, editDay: editDay, dayPhotos: dayPhotos, dayCover: dayCover, editNote: editNote, photoMeta: photoMeta, pushEncrypt: pushEncrypt, vapidJwt: vapidJwt, pushText: pushText, b64u: b64u, unb64u: unb64u };
+  window.__ug = { ready: ready, pushText: pushText, db: function () { return db; }, cloud: cloud, setApi: function (u) { API_URL = u; }, pull: pull, flush: flush, render: render, putRec: putRec, addPhotoData: addPhotoData, openViewer: openViewer, albumOrder: albumOrder, exifDate: exifDate, editDay: editDay, dayPhotos: dayPhotos, dayCover: dayCover, editNote: editNote, photoMeta: photoMeta, pushEncrypt: pushEncrypt, vapidJwt: vapidJwt, pushText: pushText, b64u: b64u, unb64u: unb64u };
 })();
 </script>
 </body>
